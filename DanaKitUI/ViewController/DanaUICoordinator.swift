@@ -11,6 +11,7 @@ enum DanaUIScreen {
     case insulinConfirmationScreen
     case bolusSpeedScreen
     case deviceScanningScreen
+    case autoLockScreen
     case setupComplete
     case settings
     case userOptions
@@ -19,7 +20,8 @@ enum DanaUIScreen {
     case refillCannulaOnly
     case refillFull
 
-    func next() -> DanaUIScreen? {
+    /// hasAutoLock: the paired pump has the auto lock setting (Dana-i2)
+    func next(hasAutoLock: Bool) -> DanaUIScreen? {
         switch self {
         case .firstRunScreen:
             return nil
@@ -32,6 +34,8 @@ enum DanaUIScreen {
         case .bolusSpeedScreen:
             return .deviceScanningScreen
         case .deviceScanningScreen:
+            return hasAutoLock ? .autoLockScreen : .setupComplete
+        case .autoLockScreen:
             return .setupComplete
         default:
             return nil
@@ -39,23 +43,21 @@ enum DanaUIScreen {
     }
 }
 
-protocol DanaUINavigator: AnyObject {
-    func navigateTo(_ screen: DanaUIScreen)
-}
-
-class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, CompletionNotifying, UINavigationControllerDelegate {
+class DanaUICoordinator: UINavigationController, @MainActor PumpManagerOnboarding, @MainActor CompletionNotifying,
+    UINavigationControllerDelegate
+{
     var pumpManagerOnboardingDelegate: PumpManagerOnboardingDelegate?
 
     var completionDelegate: CompletionDelegate?
 
     var screenStack = [DanaUIScreen]()
     var currentScreen: DanaUIScreen {
-        screenStack.last!
+        screenStack.last ?? .firstRunScreen
     }
 
     private let colorPalette: LoopUIColorPalette
 
-    private var pumpManager: DanaKitPumpManager?
+    private var pumpManager: DanaKitPumpManager
 
     private var allowedInsulinTypes: [InsulinType]
 
@@ -69,19 +71,17 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
         allowedInsulinTypes: [InsulinType] = []
     )
     {
-        if pumpManager == nil, pumpManagerSettings == nil {
-            self.pumpManager = DanaKitPumpManager(state: DanaKitPumpManagerState(rawValue: [:]))
-        } else if pumpManager == nil, pumpManagerSettings != nil {
-            let basal = DanaKitPumpManagerState.convertBasal(pumpManagerSettings!.basalSchedule.items)
+        if let pumpManager {
+            self.pumpManager = pumpManager
+        } else if let pumpManagerSettings {
+            let basal = DanaKitPumpManagerState.convertBasal(pumpManagerSettings.basalSchedule.items)
             self.pumpManager = DanaKitPumpManager(state: DanaKitPumpManagerState(basalSchedule: basal))
         } else {
-            self.pumpManager = pumpManager
+            self.pumpManager = DanaKitPumpManager(state: DanaKitPumpManagerState(rawValue: [:]))
         }
 
         self.colorPalette = colorPalette
-
         self.allowDebugFeatures = allowDebugFeatures
-
         self.allowedInsulinTypes = allowedInsulinTypes
 
         super.init(navigationBarClass: UINavigationBar.self, toolbarClass: UIToolbar.self)
@@ -137,12 +137,12 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
         case .danaiExplaination:
             return hostingController(
                 rootView: DanaIExplainationView(nextAction: stepFinished),
-                title: String(localized: "Setting up Dana-i", comment: "Title for dana-i explaination")
+                title: String(localized: "Setting up Dana-i/i2", comment: "Title for dana-i and dana-i2 explaination")
             )
 
         case .insulinConfirmationScreen:
             let confirm: (InsulinType) -> Void = { confirmedType in
-                self.pumpManager?.state.insulinType = confirmedType
+                self.pumpManager.state.insulinType = confirmedType
                 self.stepFinished()
             }
             let view = InsulinTypeConfirmation(
@@ -157,7 +157,7 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
 
         case .bolusSpeedScreen:
             let next: (BolusSpeed) -> Void = { bolusSpeed in
-                self.pumpManager?.state.bolusSpeed = bolusSpeed
+                self.pumpManager.state.bolusSpeed = bolusSpeed
                 self.stepFinished()
             }
 
@@ -167,9 +167,9 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
             )
 
         case .deviceScanningScreen:
-            pumpManager?.state.isOnBoarded = true
-            pumpManager?.notifyStateDidChange()
-            pumpManagerOnboardingDelegate?.pumpManagerOnboarding(didOnboardPumpManager: pumpManager!)
+            pumpManager.state.isOnBoarded = true
+            pumpManager.notifyStateDidChange()
+            pumpManagerOnboardingDelegate?.pumpManagerOnboarding(didOnboardPumpManager: pumpManager)
 
             let viewModel = DanaKitScanViewModel(pumpManager, nextStep: stepFinished)
             return hostingController(
@@ -177,32 +177,37 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
                 title: String(localized: "Pairing", comment: "Title for DanaKitScanView")
             )
 
+        case .autoLockScreen:
+            let viewModel = DanaKitAutoLockViewModel(pumpManager, nextStep: stepFinished)
+            return hostingController(
+                rootView: DanaKitAutoLock(viewModel: viewModel),
+                title: String(localized: "Auto lock", comment: "Title for Dana-i2 auto lock")
+            )
+
         case .setupComplete:
             let nextStep: () -> Void = {
-                self.pumpManagerOnboardingDelegate?.pumpManagerOnboarding(didCreatePumpManager: self.pumpManager!)
+                self.pumpManagerOnboardingDelegate?.pumpManagerOnboarding(didCreatePumpManager: self.pumpManager)
                 self.completionDelegate?.completionNotifyingDidComplete(self)
 
-                if let pumpManager = self.pumpManager {
-                    pumpManager.pumpDelegate.notify { delegate in
-                        guard let delegate else {
-                            return
-                        }
-
-                        let dose = DoseEntry.resume(insulinType: pumpManager.state.insulinType)
-                        delegate.pumpManager(
-                            pumpManager,
-                            hasNewPumpEvents: [NewPumpEvent.resume(dose: dose)],
-                            lastReconciliation: Date.now,
-                            replacePendingEvents: true
-                        ) { _ in }
+                self.pumpManager.pumpDelegate.notify { delegate in
+                    guard let delegate else {
+                        return
                     }
+
+                    let dose = DoseEntry.resume(insulinType: self.pumpManager.state.insulinType)
+                    delegate.pumpManager(
+                        self.pumpManager,
+                        hasNewPumpEvents: [NewPumpEvent.resume(dose: dose)],
+                        lastReconciliation: Date.now,
+                        replacePendingEvents: true
+                    ) { _ in }
                 }
             }
 
             let view = DanaKitSetupCompleteView(
                 finish: nextStep,
-                friendlyPumpModelName: pumpManager?.state.getFriendlyDeviceName() ?? "",
-                imageName: pumpManager?.state.getDanaPumpImageName() ?? "danai"
+                friendlyPumpModelName: pumpManager.state.getFriendlyDeviceName(),
+                imageName: pumpManager.state.getDanaPumpImageName()
             )
             return hostingController(
                 rootView: view,
@@ -221,11 +226,11 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
             let view = DanaKitSettingsView(
                 viewModel: viewModel,
                 supportedInsulinTypes: allowedInsulinTypes,
-                imageName: pumpManager?.state.getDanaPumpImageName() ?? "danai"
+                imageName: pumpManager.state.getDanaPumpImageName()
             )
             return hostingController(
                 rootView: view,
-                title: pumpManager?.state.getFriendlyDeviceName() ?? ""
+                title: pumpManager.state.getFriendlyDeviceName()
             )
 
         case .userOptions:
@@ -237,13 +242,13 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
 
         case .bolusSpeed:
             let bolusSpeedChanged: (BolusSpeed) -> Void = { bolusSpeed in
-                self.pumpManager?.state.bolusSpeed = bolusSpeed
-                self.pumpManager?.notifyStateDidChange()
+                self.pumpManager.state.bolusSpeed = bolusSpeed
+                self.pumpManager.notifyStateDidChange()
             }
 
             return hostingController(
                 rootView: DanaKitSettingsPumpSpeed(
-                    value: Int(pumpManager?.state.bolusSpeed.rawValue ?? 0),
+                    value: Int(pumpManager.state.bolusSpeed.rawValue),
                     didChange: bolusSpeedChanged
                 ),
                 title: String(localized: "Delivery speed", comment: "Title for delivery speed")
@@ -251,12 +256,12 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
 
         case .insulinType:
             let confirmInsulinType: (InsulinType) -> Void = { insulinType in
-                self.pumpManager?.state.insulinType = insulinType
-                self.pumpManager?.notifyStateDidChange()
+                self.pumpManager.state.insulinType = insulinType
+                self.pumpManager.notifyStateDidChange()
             }
             return hostingController(
                 rootView: InsulinTypeView(
-                    initialValue: pumpManager?.state.insulinType ?? allowedInsulinTypes[0],
+                    initialValue: pumpManager.state.insulinType ?? allowedInsulinTypes[0],
                     supportedInsulinTypes: allowedInsulinTypes,
                     didConfirm: confirmInsulinType
                 ),
@@ -280,10 +285,10 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
     }
 
     func stepFinished() {
-        if let nextStep = currentScreen.next() {
+        if let nextStep = currentScreen.next(hasAutoLock: pumpManager.state.autoLock != nil) {
             navigateTo(nextStep)
         } else {
-            pumpManager?.notifyDelegateOfDeactivation {
+            pumpManager.notifyDelegateOfDeactivation {
                 DispatchQueue.main.async {
                     self.completionDelegate?.completionNotifyingDidComplete(self)
                 }
@@ -292,10 +297,6 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
     }
 
     func getInitialScreen() -> DanaUIScreen {
-        guard let pumpManager = self.pumpManager else {
-            return .firstRunScreen
-        }
-
         if pumpManager.isOnboarded {
             return .settings
         }
@@ -319,9 +320,7 @@ class DanaUICoordinator: UINavigationController, PumpManagerOnboarding, Completi
             return
         }
     }
-}
 
-extension DanaUICoordinator: DanaUINavigator {
     func navigateTo(_ screen: DanaUIScreen) {
         screenStack.append(screen)
         let viewController = viewControllerForScreen(screen)
